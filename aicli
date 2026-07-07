@@ -664,77 +664,239 @@ mode_script() {
 # ─────────────────────────────────────────────────────────────────────────────
 #  MODE: agent  — autonomous command loop until goal is achieved
 # ─────────────────────────────────────────────────────────────────────────────
+
+# Best-effort guard for obviously destructive commands. Not a sandbox — just a
+# tripwire so an unattended loop doesn't casually wipe a disk or force-push.
+_AGENT_DANGER_RE='rm[[:space:]]+-[a-zA-Z]*[rR][a-zA-Z]*[[:space:]]+(/|~|\$HOME)/?([[:space:]]|$)|rm[[:space:]]+-[a-zA-Z]*[rR][a-zA-Z]*[[:space:]]+\*([[:space:]]|$)|mkfs\.|dd[[:space:]]+if=|:\(\)[[:space:]]*\{[[:space:]]*:\|:\&[[:space:]]*\}[[:space:]]*;|>[[:space:]]*/dev/(sd|nvme|hd)|shutdown|reboot|poweroff|init[[:space:]]+0|killall[[:space:]]+-9|chmod[[:space:]]+-R[[:space:]]+777[[:space:]]+/|chown[[:space:]]+-R.*[[:space:]]+/([[:space:]]|$)|curl[^|]*\|[[:space:]]*(sh|bash)|wget[^|]*\|[[:space:]]*(sh|bash)|drop[[:space:]]+table|git[[:space:]]+push[[:space:]]+.*--force'
+
+is_destructive() {
+  printf '%s' "$1" | grep -qiE "$_AGENT_DANGER_RE"
+}
+
+# Truncate long command output before feeding it back to the model, keeping
+# head + tail so both the setup and the final error are visible.
+_agent_truncate() {
+  local text="$1" max=4000 head_n=2500 tail_n=800
+  local len; len="$(printf '%s' "$text" | wc -c | tr -d '[:space:]')"
+  if [ "$len" -le "$max" ]; then printf '%s' "$text"; return; fi
+  local head_part tail_part
+  head_part="$(printf '%s' "$text" | head -c "$head_n")"
+  tail_part="$(printf '%s' "$text" | tail -c "$tail_n")"
+  printf '%s\n...[truncated %d bytes]...\n%s' "$head_part" "$(( len - head_n - tail_n ))" "$tail_part"
+}
+
+# Append an assistant turn (the model's raw reply) + a user turn (our reply to it)
+_agent_push() {
+  local msgs="$1" a="$2" u="$3"
+  printf '%s' "$msgs" | jq --arg a "$a" --arg u "$u" \
+    '. + [{"role":"assistant","content":$a},{"role":"user","content":$u}]'
+}
+
 AGENT_SYSTEM='You are an autonomous shell agent working to achieve a goal.
-Each turn: output ONE shell command to run next, OR the single word DONE if the goal is achieved.
+Each turn, reply with EXACTLY ONE JSON object on a single line — no markdown, no code fences, no commentary before or after it.
+
+Choose ONE action per turn:
+  {"action":"run","cmd":"<one shell command>","note":"<short reason, optional>"}
+  {"action":"done","verify_cmd":"<command that exits 0 only if the goal is truly met>","note":"<why you believe it is met>"}
+  {"action":"ask_user","question":"<question for the human>"}
+
 Rules:
-- Output ONLY a bare shell command or DONE — no markdown, no explanation, no code fences
-- Correct syntax for OS=__OS__, shell=__SHELL__
+- action=run: exactly one command; correct syntax for OS=__OS__, shell=__SHELL__
+- action=done: verify_cmd is REQUIRED — it will actually be executed to confirm before the loop stops. Never claim done without it.
+- action=ask_user: only when genuinely blocked (missing credential, ambiguous target) — not a substitute for investigating yourself
 - Strategy: observe current state → diagnose root cause → fix → verify
-- After seeing command output (exit_code + stdout/stderr), decide if goal is met'
+- Command output you are shown may be truncated (marked "...[truncated N bytes]..."); reason from what you can see
+- Base every decision only on actual command output you were shown — never invent results'
 
 mode_agent() {
-  local goal="$1" confirm="${2:-false}" max_iter="${3:-10}"
+  local goal="$1" confirm="${2:-false}" max_iter="${3:-10}" session="${4:-}" yolo="${5:-false}"
   local iter=0
+  local session_file=""
+  [ -n "$session" ] && session_file="${SESSIONS_DIR}/${session}.agent.json"
 
   local system="$AGENT_SYSTEM"
   system="${system/__OS__/$OS}"
   system="${system/__SHELL__/$CURRENT_SHELL}"
+
+  local messages
+  if [ -n "$session_file" ] && [ -f "$session_file" ]; then
+    goal="$(jq -r '.goal' "$session_file")"
+    messages="$(jq -c '.messages' "$session_file")"
+    info "Resumed agent session '${session}' ($(printf '%s' "$messages" | jq 'length') messages so far)"
+  else
+    messages="$(jq -n --arg p "$goal" '[{"role":"user","content":$p}]')"
+  fi
   system="Goal: ${goal}
 
 ${system}"
 
-  local messages
-  messages="$(jq -n --arg p "$goal" '[{"role":"user","content":$p}]')"
+  _agent_save() {
+    [ -z "$session_file" ] && return
+    jq -n --arg g "$goal" --argjson m "$messages" '{goal:$g, messages:$m}' > "$session_file"
+  }
 
-  printf "${DIM}Agent  •  goal: %s  •  max %d iterations${RESET}\n\n" "$goal" "$max_iter"
+  local yolo_tag=""
+  [ "$yolo" = "true" ] && yolo_tag="  •  ${RED}YOLO${RESET}"
+  printf "${DIM}Agent  •  goal: %s  •  max %d iterations${RESET}%s\n\n" "$goal" "$max_iter" "$yolo_tag"
+
+  local prev_cmd="" repeat_count=0
 
   while [ "$iter" -lt "$max_iter" ]; do
     iter=$(( iter + 1 ))
     printf "${DIM}[%d/%d]${RESET} " "$iter" "$max_iter"
+
+    # Context compaction: once history grows large, fold older steps into a
+    # one-line marker and keep the goal + the most recent exchanges verbatim.
+    local mlen; mlen="$(printf '%s' "$messages" | jq 'length')"
+    if [ "$mlen" -gt 9 ]; then
+      messages="$(printf '%s' "$messages" | jq \
+        --arg n "$(( mlen - 1 - 6 ))" \
+        '.[0:1] + [{"role":"assistant","content":("[compacted "+$n+" earlier step(s) — continuing toward the same goal]")},{"role":"user","content":"(context compacted; continue)"}] + .[(length-6):]')"
+    fi
 
     spin_start "thinking"
     local _tmp; _tmp="$(mktemp "${TMPDIR:-/tmp}/aicli_agent_XXXXXX")"
     llm_call "$messages" "" "$system" > "$_tmp" || { spin_stop; rm -f "$_tmp"; die "LLM call failed"; }
     spin_stop
 
-    local cmd; cmd="$(cat "$_tmp")"; rm -f "$_tmp"
-    cmd="$(printf '%s' "$cmd" | sed 's/^```[a-z]*//; s/^```//' | tr -d '`' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    local raw; raw="$(cat "$_tmp")"; rm -f "$_tmp"
+    local clean; clean="$(printf '%s' "$raw" | sed 's/^```[a-zA-Z]*//; s/```$//' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 
-    case "$cmd" in
-      DONE|Done|done)
-        printf "${GREEN}✓ Goal achieved.${RESET}\n"
-        return 0 ;;
-    esac
-
-    printf "\n  ${CYAN}${BOLD}%s${RESET}\n\n" "$cmd"
-
-    if [ "$confirm" = "true" ] || [ "$(cfg_get confirm)" = "true" ]; then
-      printf "${YELLOW}Run? [Y/n/q] ${RESET}"
-      read -r ans
-      case "${ans:-y}" in
-        [Qq]*) printf "${GRAY}Aborted.${RESET}\n"; return ;;
-        [Nn]*)
-          messages="$(printf '%s' "$messages" | jq \
-            --arg c "$cmd" --arg r "User skipped this command. Try a different approach." \
-            '. + [{"role":"assistant","content":$c},{"role":"user","content":$r}]')"
-          continue ;;
-      esac
+    if ! printf '%s' "$clean" | jq -e . >/dev/null 2>&1; then
+      warn "Protocol error: model did not return valid JSON"
+      messages="$(_agent_push "$messages" "$raw" "Protocol error: your last reply was not a single valid JSON object. Reply with EXACTLY one JSON object per the schema.")"
+      _agent_save
+      continue
     fi
 
-    local output exit_code
-    output="$(eval "$cmd" 2>&1)" || true
-    exit_code=$?
-    printf '%s\n' "$output"
-    [ "$exit_code" -ne 0 ] && printf "${YELLOW}exit: %d${RESET}\n" "$exit_code"
-    printf "\n"
+    local action; action="$(printf '%s' "$clean" | jq -r '.action // empty')"
 
-    local result; result="$(printf 'exit_code=%d\n---\n%s' "$exit_code" "$output")"
-    messages="$(printf '%s' "$messages" | jq \
-      --arg c "$cmd" --arg r "$result" \
-      '. + [{"role":"assistant","content":$c},{"role":"user","content":$r}]')"
+    case "$action" in
+      run)
+        local cmd note
+        cmd="$(printf '%s' "$clean" | jq -r '.cmd // empty')"
+        note="$(printf '%s' "$clean" | jq -r '.note // empty')"
+        if [ -z "$cmd" ]; then
+          messages="$(_agent_push "$messages" "$raw" "Protocol error: action=run requires a non-empty cmd.")"
+          _agent_save; continue
+        fi
+
+        if [ "$cmd" = "$prev_cmd" ]; then
+          repeat_count=$(( repeat_count + 1 ))
+        else
+          repeat_count=0
+        fi
+        prev_cmd="$cmd"
+        if [ "$repeat_count" -ge 2 ]; then
+          printf "\n"
+          warn "Agent stuck: same command repeated 3 times in a row — aborting."
+          printf "  ${GRAY}%s${RESET}\n" "$cmd"
+          _agent_save
+          return 1
+        fi
+
+        [ -n "$note" ] && printf "${GRAY}%s${RESET}\n" "$note"
+        printf "\n  ${CYAN}${BOLD}%s${RESET}\n\n" "$cmd"
+
+        local ask=false
+        if [ "$yolo" != "true" ]; then
+          if is_destructive "$cmd"; then
+            printf "${RED}⚠ potentially destructive command${RESET}\n"
+            ask=true
+          elif [ "$confirm" = "true" ] || [ "$(cfg_get confirm)" = "true" ]; then
+            ask=true
+          fi
+        fi
+
+        if [ "$ask" = "true" ]; then
+          printf "${YELLOW}Run? [Y/n/q] ${RESET}"
+          read -r ans
+          case "${ans:-y}" in
+            [Qq]*) printf "${GRAY}Aborted.${RESET}\n"; _agent_save; return ;;
+            [Nn]*)
+              messages="$(_agent_push "$messages" "$raw" "User declined to run this command. Try a different approach.")"
+              _agent_save
+              continue ;;
+          esac
+        fi
+
+        local output exit_code
+        if output="$(eval "$cmd" 2>&1)"; then
+          exit_code=0
+        else
+          exit_code=$?
+        fi
+        printf '%s\n' "$output"
+        [ "$exit_code" -ne 0 ] && printf "${YELLOW}exit: %d${RESET}\n" "$exit_code"
+        printf "\n"
+
+        local trunc; trunc="$(_agent_truncate "$output")"
+        local result; result="$(printf 'exit_code=%d\n---\n%s' "$exit_code" "$trunc")"
+        messages="$(_agent_push "$messages" "$raw" "$result")"
+        _agent_save
+        ;;
+
+      done)
+        local verify note
+        verify="$(printf '%s' "$clean" | jq -r '.verify_cmd // empty')"
+        note="$(printf '%s' "$clean" | jq -r '.note // empty')"
+        if [ -z "$verify" ]; then
+          messages="$(_agent_push "$messages" "$raw" "Protocol error: action=done requires a non-empty verify_cmd. Provide a command that proves the goal is met.")"
+          _agent_save; continue
+        fi
+
+        [ -n "$note" ] && printf "${GRAY}%s${RESET}\n" "$note"
+        printf "${DIM}Verifying:${RESET}  %s\n" "$verify"
+
+        if [ "$yolo" != "true" ] && is_destructive "$verify"; then
+          printf "${RED}⚠ potentially destructive verify command${RESET}\n${YELLOW}Run? [Y/n] ${RESET}"
+          read -r ans
+          case "${ans:-y}" in [Nn]*)
+            messages="$(_agent_push "$messages" "$raw" "User declined to run verify_cmd. Choose a safer verification or reconsider.")"
+            _agent_save; continue ;;
+          esac
+        fi
+
+        local vout vexit
+        if vout="$(eval "$verify" 2>&1)"; then
+          vexit=0
+        else
+          vexit=$?
+        fi
+        printf '%s\n\n' "$vout"
+
+        if [ "$vexit" -eq 0 ]; then
+          printf "${GREEN}✓ Goal achieved (verified).${RESET}\n"
+          _agent_save
+          return 0
+        else
+          warn "Verification failed (exit ${vexit}) — goal not yet met."
+          local trunc; trunc="$(_agent_truncate "$vout")"
+          messages="$(_agent_push "$messages" "$raw" "verify_cmd failed with exit ${vexit}:
+${trunc}
+Goal is NOT yet met. Continue investigating.")"
+          _agent_save
+        fi
+        ;;
+
+      ask_user)
+        local question; question="$(printf '%s' "$clean" | jq -r '.question // empty')"
+        [ -z "$question" ] && question="(no question provided)"
+        printf "${CYAN}${BOLD}?${RESET} %s\n${YELLOW}> ${RESET}" "$question"
+        local ans; read -r ans
+        messages="$(_agent_push "$messages" "$raw" "$ans")"
+        _agent_save
+        ;;
+
+      *)
+        messages="$(_agent_push "$messages" "$raw" "Protocol error: unknown or missing action '${action}'. Use one of: run | done | ask_user.")"
+        _agent_save
+        ;;
+    esac
   done
 
   printf "${YELLOW}⚠ Max iterations (%d) reached.${RESET}\n" "$max_iter"
+  [ -n "$session_file" ] && info "Resume with: ${PROG} --agent --session ${session} --max-iter <n> \"...\""
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1061,18 +1223,25 @@ ${BOLD}MODES${RESET}  (-m / --mode)
   cmd      Natural language → shell command, runs immediately  [default]
   script   Generate a reusable script file (sh / py / ts / …)
   chat     Multi-turn conversation with context
-  agent    Autonomous loop: run → observe → fix → repeat until goal met
+  agent    Autonomous loop: run → observe → verify → repeat until goal met
 
 ${BOLD}OPTIONS${RESET}
   -m, --mode  <cmd|script|chat|agent>   Set mode
   --model     <name>                    LLM to use (see below)
-  --confirm                             Ask before running commands
+  --confirm                             Ask before running commands (agent: always asks for destructive ones)
   --lang      <sh|py|ts|auto>           Script language preference
   -o, --output <file>                   Save script to path (script mode)
-  --session   <id>                      Load/save chat session by name
+  --session   <id>                      Load/save chat session, or resume an agent run by id
   -a, --agent                           Shorthand for -m agent
-  --max-iter  <n>                       Max agent iterations (default: 10)
+  --max-iter  <n>                       Max agent iterations this run (default: 10)
+  --yolo                                Agent: skip ALL confirmations, including destructive-command guard
   -h, --help                            Show this help
+
+${BOLD}AGENT MODE${RESET}
+  每轮模型必须回复一个 JSON 动作：run（执行一条命令）/ done（附带 verify_cmd，
+  会被实际执行以确认目标达成）/ ask_user（阻塞时向你提问）。
+  内置防护：危险命令（rm -rf /、dd、fork bomb 等）即使不加 --confirm 也会暂停确认；
+  连续 3 次重复相同命令会自动中止；超长输出会截断；--session <id> 可断点续跑。
 
 ${BOLD}MODELS${RESET}  (默认最新版本，aicli config models 查看全部)
   claude-sonnet → claude-sonnet-latest   claude-opus → claude-opus-latest (自动最新)
@@ -1099,6 +1268,8 @@ ${BOLD}EXAMPLES${RESET}
   aicli -m chat --session work "explain kubernetes ingress"
   aicli --agent "nginx is returning 502, diagnose and fix"
   aicli --agent --max-iter 15 --model claude-opus "redis OOM, find and resolve"
+  aicli --agent --session incident1 "disk full on /var, free up 5GB"
+  aicli --agent --session incident1 --max-iter 10   # resume without repeating the goal
   aicli check
 EOF
 }
@@ -1112,7 +1283,7 @@ main() {
 
   local mode="" model="" confirm="false" lang="auto" output="" session=""
   local prompt_parts=()
-  local verbose="false" logfile="" max_iter="10"
+  local verbose="false" logfile="" max_iter="10" yolo="false"
 
   # Check for subcommands first
   case "${1:-}" in
@@ -1146,6 +1317,7 @@ main() {
       --session)    session="$2"; shift 2 ;;
       -a|--agent)   mode="agent"; shift ;;
       --max-iter)   max_iter="$2"; shift 2 ;;
+      --yolo)       yolo="true"; shift ;;
       -v|--verbose) verbose="true"; shift ;;
       --log)        logfile="$2"; shift 2 ;;
       -h|--help)    usage; return ;;
@@ -1184,8 +1356,11 @@ main() {
       mode_chat "$prompt" "$session"
       ;;
     agent)
-      [ -z "$prompt" ] && die "Provide a goal.  Example: aicli --agent \"nginx is returning 502, fix it\""
-      mode_agent "$prompt" "$confirm" "$max_iter"
+      if [ -z "$prompt" ]; then
+        [ -z "$session" ] && die "Provide a goal.  Example: aicli --agent \"nginx is returning 502, fix it\""
+        [ -f "${SESSIONS_DIR}/${session}.agent.json" ] || die "No goal given and no saved agent session '${session}' found."
+      fi
+      mode_agent "$prompt" "$confirm" "$max_iter" "$session" "$yolo"
       ;;
     *)
       die "Unknown mode: $mode. Use: cmd | script | chat | agent"
