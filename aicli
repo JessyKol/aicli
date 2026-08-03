@@ -718,6 +718,19 @@ mode_agent() {
   system="${system/__OS__/$OS}"
   system="${system/__SHELL__/$CURRENT_SHELL}"
 
+  # Load AGENT.md for project-specific conventions / build commands / dos & don'ts
+  local _agent_content="" _agent_file
+  for _agent_file in "./AGENT.md" "${HOME}/.config/aicli/agent.md"; do
+    [ -f "$_agent_file" ] && _agent_content="$(cat "$_agent_file")" && break
+  done
+  [ -n "$_agent_content" ] && system="${_agent_content}
+
+${system}"
+
+  # Temp file to receive actual model ID from API responses (same mechanism as chat mode)
+  local _model_file; _model_file="$(mktemp)"
+  export _AICLI_MODEL_FILE="$_model_file"
+
   local messages
   if [ -n "$session_file" ] && [ -f "$session_file" ]; then
     goal="$(jq -r '.goal' "$session_file")"
@@ -756,8 +769,13 @@ ${system}"
 
     spin_start "thinking"
     local _tmp; _tmp="$(mktemp "${TMPDIR:-/tmp}/aicli_agent_XXXXXX")"
-    llm_call "$messages" "" "$system" > "$_tmp" || { spin_stop; rm -f "$_tmp"; die "LLM call failed"; }
+    llm_call "$messages" "" "$system" > "$_tmp" || { spin_stop; rm -f "$_tmp" "$_model_file"; unset _AICLI_MODEL_FILE; die "LLM call failed"; }
     spin_stop
+
+    # Show actual model ID from API on first response
+    if [ "$iter" -eq 1 ] && [ -s "$_model_file" ]; then
+      printf "${DIM}← %s${RESET}\n" "$(cat "$_model_file")"
+    fi
 
     local raw; raw="$(cat "$_tmp")"; rm -f "$_tmp"
     local clean; clean="$(printf '%s' "$raw" | sed 's/^```[a-zA-Z]*//; s/```$//' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -792,6 +810,7 @@ ${system}"
           warn "Agent stuck: same command repeated 3 times in a row — aborting."
           printf "  ${GRAY}%s${RESET}\n" "$cmd"
           _agent_save
+          rm -f "$_model_file"; unset _AICLI_MODEL_FILE
           return 1
         fi
 
@@ -812,7 +831,7 @@ ${system}"
           printf "${YELLOW}Run? [Y/n/q] ${RESET}"
           read -r ans
           case "${ans:-y}" in
-            [Qq]*) printf "${GRAY}Aborted.${RESET}\n"; _agent_save; return ;;
+            [Qq]*) printf "${GRAY}Aborted.${RESET}\n"; _agent_save; rm -f "$_model_file"; unset _AICLI_MODEL_FILE; return ;;
             [Nn]*)
               messages="$(_agent_push "$messages" "$raw" "User declined to run this command. Try a different approach.")"
               _agent_save
@@ -868,6 +887,7 @@ ${system}"
         if [ "$vexit" -eq 0 ]; then
           printf "${GREEN}✓ Goal achieved (verified).${RESET}\n"
           _agent_save
+          rm -f "$_model_file"; unset _AICLI_MODEL_FILE
           return 0
         else
           warn "Verification failed (exit ${vexit}) — goal not yet met."
@@ -895,6 +915,7 @@ Goal is NOT yet met. Continue investigating.")"
     esac
   done
 
+  rm -f "$_model_file"; unset _AICLI_MODEL_FILE
   printf "${YELLOW}⚠ Max iterations (%d) reached.${RESET}\n" "$max_iter"
   [ -n "$session_file" ] && info "Resume with: ${PROG} --agent --session ${session} --max-iter <n> \"...\""
 }
