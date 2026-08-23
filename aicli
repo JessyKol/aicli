@@ -252,15 +252,9 @@ resolve_model() {
   fi
 
   # 3. provider:model 直接格式（如 anthropic:claude-3-5-sonnet）
+  # 通配任意 provider 前缀 — 新厂商无需在此注册，llm_call 会按 OpenAI 兼容协议兜底
   case "$alias" in
-    anthropic:*) echo "anthropic ${alias#anthropic:}"; return ;;
-    openai:*)    echo "openai    ${alias#openai:}";    return ;;
-    deepseek:*)  echo "deepseek  ${alias#deepseek:}";  return ;;
-    zhipu:*)     echo "zhipu     ${alias#zhipu:}";     return ;;
-    moonshot:*)  echo "moonshot  ${alias#moonshot:}";  return ;;
-    gemini:*)    echo "gemini    ${alias#gemini:}";    return ;;
-    minimax:*)   echo "minimax   ${alias#minimax:}";   return ;;
-    openrouter:*)echo "openrouter ${alias#openrouter:}"; return ;;
+    *:*) echo "${alias%%:*} ${alias#*:}"; return ;;
   esac
 
   # 4. 含 / 的视为 openrouter 透传（如 meta-llama/llama-3.3-70b）
@@ -532,7 +526,18 @@ llm_call() {
       call_openai_compat "$messages" "$model_id" "$k" "$base" "$system" \
         '-H "HTTP-Referer: https://github.com/aicli" -H "X-Title: aicli"' ;;
     *)
-      die "Unknown provider: $provider" ;;
+      # 未注册的新厂商 — 假设它是 OpenAI 兼容接口（绝大多数 LLM API 都是），
+      # 只要用户配置了 base_url + api_key 就能直接用，无需修改 aicli 本身
+      local env_var; env_var="$(printf '%s' "$provider" | tr '[:lower:]-' '[:upper:]_')_API_KEY"
+      local k; k="$(get_key "$provider" "$env_var")"
+      local base; base="$(cfg_get "${provider}_base_url")"
+      if [ -z "$k" ] || [ -z "$base" ]; then
+        die "Unknown provider '${provider}'. 如果它兼容 OpenAI chat/completions 接口，配置一下即可（无需改代码）：
+  ${PROG} config --set ${provider}.base_url=https://api.example.com/v1
+  ${PROG} config --set ${provider}.api_key=sk-...
+然后：${PROG} --model ${provider}:<model-id> \"...\""
+      fi
+      call_openai_compat "$messages" "$model_id" "$k" "$base" "$system" ;;
   esac
   # 计时日志（通过临时文件读取返回值后计算）
   local _t1; _t1="$SECONDS"
@@ -1098,18 +1103,13 @@ cmd_config() {
     --set|set)
       for pair in "$@"; do
         case "$pair" in
-          anthropic.api_key=*)  cfg_set "apikey_anthropic"      "${pair#*=}" ;;
-          openai.api_key=*)     cfg_set "apikey_openai"         "${pair#*=}" ;;
-          deepseek.api_key=*)   cfg_set "apikey_deepseek"       "${pair#*=}" ;;
-          zhipu.api_key=*)      cfg_set "apikey_zhipu"          "${pair#*=}" ;;
-          moonshot.api_key=*)   cfg_set "apikey_moonshot"       "${pair#*=}" ;;
-          moonshot.base_url=*)  cfg_set "moonshot_base_url"     "${pair#*=}" ;;
-          gemini.api_key=*)     cfg_set "apikey_gemini"         "${pair#*=}" ;;
-          minimax.api_key=*)    cfg_set "apikey_minimax"        "${pair#*=}" ;;
+          # 通用 <provider>.api_key= / <provider>.base_url= — 任意 provider 名称，
+          # 新厂商无需在此单独注册即可配置密钥/endpoint
+          *.api_key=*)
+            cfg_set "apikey_${pair%%.api_key=*}" "${pair#*=}" ;;
+          *.base_url=*)
+            cfg_set "${pair%%.base_url=*}_base_url" "${pair#*=}" ;;
           minimax.group_id=*)   cfg_set "apikey_minimax_group"  "${pair#*=}" ;;
-          openrouter.api_key=*) cfg_set "apikey_openrouter"     "${pair#*=}" ;;
-          openrouter.base_url=*)cfg_set "openrouter_base_url"   "${pair#*=}" ;;
-          zhipu.base_url=*)     cfg_set "zhipu_base_url"        "${pair#*=}" ;;
           model=*|mode=*|confirm=*)
                                 cfg_set "${pair%%=*}"           "${pair#*=}" ;;
           *)
