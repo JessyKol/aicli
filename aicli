@@ -217,6 +217,12 @@ glm-5.1=zhipu:glm-5.1
 glm-5.2=zhipu:glm-5.2
 glm-flash=zhipu:glm-4-flash
 
+# Moonshot AI — Kimi (无 latest 端点，手动指定最新版)
+kimi=moonshot:kimi-k3
+kimi3=moonshot:kimi-k3
+kimi-k3=moonshot:kimi-k3
+kimi-k2=moonshot:kimi-k2-0711-preview
+
 # MiniMax
 minimax=minimax:abab6.5s-chat
 CATALOG
@@ -251,6 +257,7 @@ resolve_model() {
     openai:*)    echo "openai    ${alias#openai:}";    return ;;
     deepseek:*)  echo "deepseek  ${alias#deepseek:}";  return ;;
     zhipu:*)     echo "zhipu     ${alias#zhipu:}";     return ;;
+    moonshot:*)  echo "moonshot  ${alias#moonshot:}";  return ;;
     gemini:*)    echo "gemini    ${alias#gemini:}";    return ;;
     minimax:*)   echo "minimax   ${alias#minimax:}";   return ;;
     openrouter:*)echo "openrouter ${alias#openrouter:}"; return ;;
@@ -508,6 +515,12 @@ llm_call() {
       local zhipu_base
       zhipu_base="$(cfg_get zhipu_base_url || echo "https://open.bigmodel.cn/api/coding/paas/v4")"
       call_openai_compat "$messages" "$model_id" "$k" "$zhipu_base" "$system" ;;
+    moonshot)
+      local k; k="$(get_key moonshot MOONSHOT_API_KEY)"
+      [ -z "$k" ] && die "No Moonshot (Kimi) key. Run: ${PROG} config --set moonshot.api_key=..."
+      local moonshot_base
+      moonshot_base="$(cfg_get moonshot_base_url || echo "https://api.moonshot.cn/v1")"
+      call_openai_compat "$messages" "$model_id" "$k" "$moonshot_base" "$system" ;;
     gemini)
       call_gemini "$messages" "$model_id" "$system" ;;
     minimax)
@@ -1089,6 +1102,8 @@ cmd_config() {
           openai.api_key=*)     cfg_set "apikey_openai"         "${pair#*=}" ;;
           deepseek.api_key=*)   cfg_set "apikey_deepseek"       "${pair#*=}" ;;
           zhipu.api_key=*)      cfg_set "apikey_zhipu"          "${pair#*=}" ;;
+          moonshot.api_key=*)   cfg_set "apikey_moonshot"       "${pair#*=}" ;;
+          moonshot.base_url=*)  cfg_set "moonshot_base_url"     "${pair#*=}" ;;
           gemini.api_key=*)     cfg_set "apikey_gemini"         "${pair#*=}" ;;
           minimax.api_key=*)    cfg_set "apikey_minimax"        "${pair#*=}" ;;
           minimax.group_id=*)   cfg_set "apikey_minimax_group"  "${pair#*=}" ;;
@@ -1198,7 +1213,7 @@ cmd_check() {
   fi
 
   printf "\n${BOLD}Configured providers${RESET}\n"
-  local providers=(anthropic openai deepseek zhipu gemini minimax openrouter)
+  local providers=(anthropic openai deepseek zhipu moonshot gemini minimax openrouter)
   for name in "${providers[@]}"; do
     local k
     k="$(cfg_get "apikey_${name}" || true)"
@@ -1207,6 +1222,7 @@ cmd_check() {
       openai)     [ -z "$k" ] && k="${OPENAI_API_KEY:-}" ;;
       deepseek)   [ -z "$k" ] && k="${DEEPSEEK_API_KEY:-}" ;;
       zhipu)      [ -z "$k" ] && k="${ZHIPU_API_KEY:-}" ;;
+      moonshot)   [ -z "$k" ] && k="${MOONSHOT_API_KEY:-}" ;;
       gemini)     [ -z "$k" ] && k="${GEMINI_API_KEY:-}" ;;
       minimax)    [ -z "$k" ] && k="${MINIMAX_API_KEY:-}" ;;
       openrouter) [ -z "$k" ] && k="${OPENROUTER_API_KEY:-}" ;;
@@ -1268,6 +1284,7 @@ ${BOLD}MODELS${RESET}  (默认最新版本，aicli config models 查看全部)
   claude-sonnet → claude-sonnet-latest   claude-opus → claude-opus-latest (自动最新)
   gpt           → gpt-4o-latest          deepseek   → deepseek-v4
   gemini        → gemini-2.5-pro         glm / glm-5.2 → zhipu:glm-5.2
+  kimi / kimi3  → moonshot:kimi-k3
   provider:model-id  直接指定（如 anthropic:claude-3-7-sonnet）
   含 / 的透传 openrouter（如 meta-llama/llama-3.3-70b）
 
